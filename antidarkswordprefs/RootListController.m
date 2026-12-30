@@ -37,6 +37,31 @@ static NSArray *ads_msg_and_mail_apps(void) {
     return list;
 }
 
+static BOOL ads_should_block_remote_content_for_target(NSString *targetID, BOOL isPlugin) {
+    if (isPlugin) return YES;
+    if (!targetID || targetID.length == 0) return NO;
+    if ([targetID containsString:@"NotificationService"] ||
+        [targetID containsString:@"NotificationContent"] ||
+        [targetID containsString:@"ShareExtension"] ||
+        [targetID containsString:@".share."]) {
+        return YES;
+    }
+    static NSSet *strictTargets;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strictTargets = [NSSet setWithArray:@[
+            @"com.apple.MobileSMS", @"com.apple.mobilemail", @"com.apple.MailCompositionService",
+            @"com.apple.iMessageAppsViewService", @"com.apple.ActivityMessagesApp",
+            @"com.apple.quicklook.QuickLookUIService", @"com.apple.QuickLookDaemon",
+            @"com.apple.Passbook",
+            @"com.google.Gmail", @"com.microsoft.Office.Outlook", @"com.yahoo.Aerogram",
+            @"ch.protonmail.protonmail", @"com.netease.mailmaster",
+            @"com.tencent.qqmail", @"cn.icoremail.Lunkr"
+        ]];
+    });
+    return [strictTargets containsObject:targetID];
+}
+
 static inline NSUserDefaults *ads_defaults(void) {
     static NSUserDefaults *sharedDefaults = nil; static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ sharedDefaults = [[NSUserDefaults alloc] initWithSuiteName:ADS_PREFS_SUITE]; }); return sharedDefaults;
@@ -677,7 +702,7 @@ static void AppPrefsChangedNotification(CFNotificationCenterRef center, void *ob
         rules[@"disableJS"] = @(level >= 2 && !isIOS16 && !isDaemon);
         rules[@"disableRTC"] = @(level >= 3 && !isDaemon);
         rules[@"disableMedia"] = @(level >= 3 && !isDaemon);
-        rules[@"blockRemoteContent"] = @(level >= 3 && !isDaemon);
+        rules[@"blockRemoteContent"] = @(level >= 3 && !isDaemon && ads_should_block_remote_content_for_target(self.targetID, self.isPlugin));
         rules[@"blockRiskyAttachments"] = @(level >= 3 && [AntiDarkSwordAppController isApplicableFeature:@"blockRiskyAttachments" forTarget:self.targetID]);
         rules[@"disableIMessageDL"] = @(level >= 3 && [AntiDarkSwordAppController isApplicableFeature:@"disableIMessageDL" forTarget:self.targetID]);
         [defaults setObject:rules forKey:dictKey];
@@ -829,7 +854,11 @@ static void AppPrefsChangedNotification(CFNotificationCenterRef center, void *ob
             if ([self.targetID isEqualToString:@"com.apple.mobilesafari"] || [self.targetID isEqualToString:@"com.apple.SafariViewService"]) return @YES;
             if ([self.targetID hasPrefix:@"com.apple."]) return @NO; return @(level >= 2); 
         }
-        if ([ads_msg_and_mail_apps() containsObject:self.targetID]) return @YES;
+        if ([ads_msg_and_mail_apps() containsObject:self.targetID]) {
+            if ([featureKey isEqualToString:@"blockRemoteContent"])
+                return @(ads_should_block_remote_content_for_target(self.targetID, self.isPlugin));
+            return @YES;
+        }
         if (level >= 3 && ([featureKey isEqualToString:@"disableRTC"] || [featureKey isEqualToString:@"disableMedia"])) {
             NSArray *browsers = @[@"com.apple.mobilesafari", @"com.apple.SafariViewService", @"com.google.chrome.ios", @"org.mozilla.ios.Firefox", @"com.brave.ios.browser", @"com.duckduckgo.mobile.ios"];
             if ([browsers containsObject:self.targetID]) return @YES;

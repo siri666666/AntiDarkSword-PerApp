@@ -117,6 +117,42 @@ static NSArray *ads_tier2_ids(void) {
     return t;
 }
 
+static BOOL ads_is_standalone_browser(NSString *targetID) {
+    if (!targetID || targetID.length == 0) return NO;
+    static NSSet *browsers;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        browsers = [NSSet setWithArray:@[
+            @"com.apple.mobilesafari", @"com.apple.SafariViewService",
+            @"com.google.chrome.ios", @"org.mozilla.ios.Firefox",
+            @"com.brave.ios.browser", @"com.duckduckgo.mobile.ios",
+            @"com.microsoft.msedge", @"com.quark.browser", @"com.kagi.kagiiOS"
+        ]];
+    });
+    return [browsers containsObject:targetID];
+}
+
+static BOOL ads_should_block_remote_content(NSString *bundleID, NSString *matchedID, NSString *parentBundleID) {
+    if (parentBundleID.length > 0) return YES;
+    static NSSet *strictRemoteBlockTargets;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strictRemoteBlockTargets = [NSSet setWithArray:@[
+            @"com.apple.MobileSMS", @"com.apple.mobilemail", @"com.apple.MailCompositionService",
+            @"com.apple.iMessageAppsViewService", @"com.apple.ActivityMessagesApp",
+            @"com.apple.quicklook.QuickLookUIService", @"com.apple.QuickLookDaemon",
+            @"com.apple.Passbook",
+            @"com.apple.messages.NotificationServiceExtension",
+            @"com.apple.MailNotificationServiceExtension",
+            @"com.google.Gmail", @"com.microsoft.Office.Outlook", @"com.yahoo.Aerogram",
+            @"ch.protonmail.protonmail", @"com.netease.mailmaster",
+            @"com.tencent.qqmail", @"cn.icoremail.Lunkr"
+        ]];
+    });
+    return (bundleID.length > 0 && [strictRemoteBlockTargets containsObject:bundleID]) ||
+           (matchedID.length > 0 && [strictRemoteBlockTargets containsObject:matchedID]);
+}
+
 // Non-atomic globals are only written inside loadPrefs() under the prefsLoaded CAS gate
 // (one writer at a time). Atomic flags are read from hooks on arbitrary threads.
 static _Atomic BOOL prefsLoaded              = NO;
@@ -292,11 +328,13 @@ static void adsApplyLosslessUAIfPossible(WKWebView *webView, WKWebViewConfigurat
     }
     NSString *appSuffix = (config && [config respondsToSelector:@selector(applicationNameForUserAgent)])
         ? config.applicationNameForUserAgent : nil;
-    if (appSuffix.length > 0 && [appSuffix rangeOfString:@"MicroMessenger" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+    if (appSuffix.length > 0) {
         NSString *osVer = adsTargetOSUnderscoreVersion();
-        NSString *built = [NSString stringWithFormat:
-            @"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 %@",
-            osVer, appSuffix];
+        NSString *cleanSuffix = adsSpoofOSVersionPreservingUA(appSuffix);
+        BOOL hasMobileToken = [cleanSuffix rangeOfString:@"Mobile/" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        NSString *built = hasMobileToken
+            ? [NSString stringWithFormat:@"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) %@", osVer, cleanSuffix]
+            : [NSString stringWithFormat:@"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 %@", osVer, cleanSuffix];
         webView.customUserAgent = built;
     }
 }
@@ -654,10 +692,12 @@ static void loadPrefs() {
     currentProcessRestricted = (globalTweakEnabled && isTargetRestricted);
     currentProcessIsPreset   = isPresetMatch;
 
-    BOOL isWeChatApp = [bundleID isEqualToString:@"com.tencent.xin"] ||
-                       [matchedID isEqualToString:@"com.tencent.xin"] ||
-                       [parentBundleID isEqualToString:@"com.tencent.xin"];
-    preserveAppUATokens = isWeChatApp;
+    BOOL isStandaloneBrowser = ads_is_standalone_browser(bundleID) || ads_is_standalone_browser(matchedID);
+    BOOL isAppleTarget = [bundleID hasPrefix:@"com.apple."] || [matchedID hasPrefix:@"com.apple."];
+    // Preserve app-specific UA tokens (e.g., MicroMessenger, QQ, BiliApp, Weibo, DingTalk)
+    // for all third-party non-browser apps while spoofing OS/Safari versions to 18.x.
+    preserveAppUATokens = (!isStandaloneBrowser && !isAppleTarget);
+    BOOL allowDefaultRemoteBlock = ads_should_block_remote_content(bundleID, matchedID, parentBundleID);
 
     disableMedia = disableRTC = disableIMessageDL = NO;
     blockRemoteContent = blockRiskyAttachments = NO;
@@ -687,9 +727,9 @@ static void loadPrefs() {
         if (perAppLevel >= 3) {
             disableMedia          = YES;
             disableRTC            = YES;
-            // WeChat hosts interactive online H5/OAuth pages inside WKWebView; blocking all https
-            // scripts/styles/images turns every page blank, so keep Lockdown+JIT+RTC+Media+LosslessUA.
-            blockRemoteContent    = !isWeChatApp;
+            // Only block all remote http/https loads on zero-click surfaces (Mail/iMessage/QuickLook/extensions).
+            // Browsers, chat, social, and AI apps keep full Lockdown+JIT+RTC+Media+UA without blanking web pages.
+            blockRemoteContent    = allowDefaultRemoteBlock;
             blockRiskyAttachments = YES;
             if (isMessageApp) disableIMessageDL = YES;
         }
@@ -727,7 +767,7 @@ static void loadPrefs() {
 
         if ([msgAndMail containsObject:matchedID]) {
             disableMedia = disableRTC = disableFileAccess = YES;
-            blockRemoteContent = !isWeChatApp;
+            blockRemoteContent = allowDefaultRemoteBlock;
             // FORCEDENTRY / BLASTPASS mitigation: suppress ImageIO parsing of risky formats at L3+.
             blockRiskyAttachments = (autoProtectLevel >= 3);
             if ([iMessageUIApps containsObject:matchedID]) disableIMessageDL = YES;

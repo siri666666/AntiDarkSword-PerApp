@@ -1,3 +1,8 @@
+## 5.0.3
+
+- Generalize lossless OS-version UA spoofing (`preserveAppUATokens`) to all third-party non-browser apps (preserving `MicroMessenger`, `QQ`, `BiliApp`, `Weibo`, `DingTalk`, etc.), while keeping full Safari UA spoofing for standalone browsers.
+- Scope default Lv3 `blockRemoteContent` strictly to zero-click surfaces (iMessage, Mail clients, QuickLook, Passbook, and app extensions) in both `AntiDarkSwordUI` and Settings UI (`RootListController`), preventing blank web pages when enabling Lv3 on browsers, chat, social, and AI apps.
+
 ## 5.0.2
 
 - WeChat (`com.tencent.xin`) lossless UA spoofing: replaces only the iOS version token while preserving `MicroMessenger/...` and `applicationNameForUserAgent`, fixing WeChat H5 OAuth login (`scope不能为空 / 10010`) under Lv1/Lv2/Lv3.
