@@ -126,6 +126,7 @@ static BOOL globalTweakEnabled               = NO;
 static BOOL globalUASpoofingEnabled          = NO;
 static NSString *customUAString              = @"";
 static _Atomic BOOL shouldSpoofUA            = NO;
+static _Atomic BOOL preserveAppUATokens      = NO;
 static BOOL globalDisableJIT                 = NO;
 static BOOL globalDisableJIT15               = NO;
 static BOOL globalDisableJS                  = NO;
@@ -228,12 +229,112 @@ static NSString *adsJSONStringLiteral(NSString *str) {
     return @"\"\"";
 }
 
+static NSString *adsTargetOSUnderscoreVersion(void) {
+    NSString *src = customUAString ?: @"";
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"iPhone OS ([0-9_]+)"
+                                                                        options:NSRegularExpressionCaseInsensitive
+                                                                          error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:src options:0 range:NSMakeRange(0, src.length)];
+    if (m && m.numberOfRanges > 1) {
+        NSString *v = [src substringWithRange:[m rangeAtIndex:1]];
+        if (v.length > 0) return v;
+    }
+    return @"18_1";
+}
+
+static NSString *adsTargetSafariVersion(void) {
+    NSString *src = customUAString ?: @"";
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"Version/([0-9.]+)"
+                                                                        options:NSRegularExpressionCaseInsensitive
+                                                                          error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:src options:0 range:NSMakeRange(0, src.length)];
+    if (m && m.numberOfRanges > 1) {
+        NSString *v = [src substringWithRange:[m rangeAtIndex:1]];
+        if (v.length > 0) return v;
+    }
+    return @"18.0";
+}
+
+static NSString *adsSpoofOSVersionPreservingUA(NSString *origUA) {
+    if (!origUA || origUA.length == 0) return origUA;
+    NSString *osVer = adsTargetOSUnderscoreVersion();
+    NSString *safariVer = adsTargetSafariVersion();
+    NSMutableString *res = [origUA mutableCopy];
+    NSRegularExpression *re1 = [NSRegularExpression regularExpressionWithPattern:@"CPU iPhone OS [0-9_]+"
+                                                                         options:NSRegularExpressionCaseInsensitive
+                                                                           error:nil];
+    [re1 replaceMatchesInString:res options:0 range:NSMakeRange(0, res.length)
+                   withTemplate:[NSString stringWithFormat:@"CPU iPhone OS %@", osVer]];
+    NSRegularExpression *re2 = [NSRegularExpression regularExpressionWithPattern:@"CPU OS [0-9_]+"
+                                                                         options:NSRegularExpressionCaseInsensitive
+                                                                           error:nil];
+    [re2 replaceMatchesInString:res options:0 range:NSMakeRange(0, res.length)
+                   withTemplate:[NSString stringWithFormat:@"CPU OS %@", osVer]];
+    NSRegularExpression *re3 = [NSRegularExpression regularExpressionWithPattern:@"Version/[0-9.]+"
+                                                                         options:NSRegularExpressionCaseInsensitive
+                                                                           error:nil];
+    [re3 replaceMatchesInString:res options:0 range:NSMakeRange(0, res.length)
+                   withTemplate:[NSString stringWithFormat:@"Version/%@", safariVer]];
+    return [res copy];
+}
+
+static void adsApplyLosslessUAIfPossible(WKWebView *webView, WKWebViewConfiguration *config) {
+    if (!webView || !shouldSpoofUA || !preserveAppUATokens) return;
+    if (![webView respondsToSelector:@selector(customUserAgent)] ||
+        ![webView respondsToSelector:@selector(setCustomUserAgent:)]) return;
+    NSString *cur = webView.customUserAgent;
+    if (cur.length > 0) {
+        NSString *spoofed = adsSpoofOSVersionPreservingUA(cur);
+        if (![spoofed isEqualToString:cur]) {
+            webView.customUserAgent = spoofed;
+        }
+        return;
+    }
+    NSString *appSuffix = (config && [config respondsToSelector:@selector(applicationNameForUserAgent)])
+        ? config.applicationNameForUserAgent : nil;
+    if (appSuffix.length > 0 && [appSuffix rangeOfString:@"MicroMessenger" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        NSString *osVer = adsTargetOSUnderscoreVersion();
+        NSString *built = [NSString stringWithFormat:
+            @"Mozilla/5.0 (iPhone; CPU iPhone OS %@ like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 %@",
+            osVer, appSuffix];
+        webView.customUserAgent = built;
+    }
+}
+
 static void injectUAScript(WKUserContentController *ucc) {
     if (!ucc || !shouldSpoofUA || !customUAString || customUAString.length == 0) return;
     // Generation-based dedup: re-inject when UA prefs change (adsUAGeneration bumped in reload).
     NSNumber *injectedGen = objc_getAssociatedObject(ucc, &kADSUCCInjectedKey);
     if ([injectedGen isKindOfClass:[NSNumber class]] && injectedGen.unsignedIntegerValue == adsUAGeneration) return;
     objc_setAssociatedObject(ucc, &kADSUCCInjectedKey, @(adsUAGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    if (preserveAppUATokens) {
+        NSString *osVer = adsTargetOSUnderscoreVersion();
+        NSString *safariVer = adsTargetSafariVersion();
+        ADSLog(@"[MITIGATION] Injecting lossless OS-version UA script (OS=%@, preserving app tokens).", osVer);
+        NSString *jsSource = [NSString stringWithFormat:
+            @"(function(){"
+             "try{"
+             "var n=navigator,d=Object.defineProperty;"
+             "var f=function(s){if(!s)return s;"
+             "return String(s)"
+             ".replace(/CPU iPhone OS [0-9_]+/i,'CPU iPhone OS %@')"
+             ".replace(/CPU OS [0-9_]+/i,'CPU OS %@')"
+             ".replace(/Version\\/[0-9.]+/i,'Version/%@');};"
+             "var su=f(n.userAgent),sa=f(n.appVersion);"
+             "d(n,'userAgent',{get:function(){return su;},configurable:true});"
+             "d(n,'appVersion',{get:function(){return sa;},configurable:true});"
+             "}catch(e){}"
+             "})();",
+            osVer, osVer, safariVer];
+        WKUserScript *script = [[WKUserScript alloc]
+            initWithSource:jsSource
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:NO];
+        [ucc addUserScript:script];
+        return;
+    }
+
     ADSLog(@"[MITIGATION] Injecting UA spoof script. UA: %@", customUAString);
 
     NSString *jsonUA = adsJSONStringLiteral(customUAString);
@@ -506,6 +607,7 @@ static void loadPrefs() {
         applyDisableMedia = applyDisableRTC = applyDisableFileAccess = NO;
         applyDisableIMessageDL = applyBlockRemoteContent = applyBlockRiskyAttachments = NO;
         shouldSpoofUA = NO;
+        preserveAppUATokens = NO;
         ADSLog(@"[STATUS] Per-app level OFF (Lv0) for %@ — all mitigations bypassed.", perAppMatchedID);
         return;
     }
@@ -552,6 +654,11 @@ static void loadPrefs() {
     currentProcessRestricted = (globalTweakEnabled && isTargetRestricted);
     currentProcessIsPreset   = isPresetMatch;
 
+    BOOL isWeChatApp = [bundleID isEqualToString:@"com.tencent.xin"] ||
+                       [matchedID isEqualToString:@"com.tencent.xin"] ||
+                       [parentBundleID isEqualToString:@"com.tencent.xin"];
+    preserveAppUATokens = isWeChatApp;
+
     disableMedia = disableRTC = disableIMessageDL = NO;
     blockRemoteContent = blockRiskyAttachments = NO;
     BOOL spoofUARule = NO;
@@ -580,7 +687,9 @@ static void loadPrefs() {
         if (perAppLevel >= 3) {
             disableMedia          = YES;
             disableRTC            = YES;
-            blockRemoteContent    = YES;
+            // WeChat hosts interactive online H5/OAuth pages inside WKWebView; blocking all https
+            // scripts/styles/images turns every page blank, so keep Lockdown+JIT+RTC+Media+LosslessUA.
+            blockRemoteContent    = !isWeChatApp;
             blockRiskyAttachments = YES;
             if (isMessageApp) disableIMessageDL = YES;
         }
@@ -618,7 +727,7 @@ static void loadPrefs() {
 
         if ([msgAndMail containsObject:matchedID]) {
             disableMedia = disableRTC = disableFileAccess = YES;
-            blockRemoteContent = YES;
+            blockRemoteContent = !isWeChatApp;
             // FORCEDENTRY / BLASTPASS mitigation: suppress ImageIO parsing of risky formats at L3+.
             blockRiskyAttachments = (autoProtectLevel >= 3);
             if ([iMessageUIApps containsObject:matchedID]) disableIMessageDL = YES;
@@ -742,7 +851,7 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
 }
 
 - (void)setApplicationNameForUserAgent:(NSString *)applicationNameForUserAgent {
-    if (shouldSpoofUA) return %orig(@"");
+    if (shouldSpoofUA && !preserveAppUATokens) return %orig(@"");
     %orig;
 }
 
@@ -753,8 +862,13 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
 - (instancetype)initWithFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     applyWebKitMitigations(configuration);
     WKWebView *webView = %orig(frame, configuration);
-    if (webView && shouldSpoofUA && [webView respondsToSelector:@selector(setCustomUserAgent:)])
-        webView.customUserAgent = customUAString;
+    if (webView && shouldSpoofUA) {
+        if (preserveAppUATokens) {
+            adsApplyLosslessUAIfPossible(webView, configuration);
+        } else if ([webView respondsToSelector:@selector(setCustomUserAgent:)]) {
+            webView.customUserAgent = customUAString;
+        }
+    }
     return webView;
 }
 
@@ -762,8 +876,13 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
     WKWebView *webView = %orig(coder);
     if (!webView) return nil;
     applyWebKitMitigations(webView.configuration);
-    if (shouldSpoofUA && [webView respondsToSelector:@selector(setCustomUserAgent:)])
-        webView.customUserAgent = customUAString;
+    if (shouldSpoofUA) {
+        if (preserveAppUATokens) {
+            adsApplyLosslessUAIfPossible(webView, webView.configuration);
+        } else if ([webView respondsToSelector:@selector(setCustomUserAgent:)]) {
+            webView.customUserAgent = customUAString;
+        }
+    }
     return webView;
 }
 
@@ -778,13 +897,28 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
             self.configuration.preferences.javaScriptEnabled = NO;
     }
     if (shouldSpoofUA) {
-        if ([self respondsToSelector:@selector(setCustomUserAgent:)]) self.customUserAgent = customUAString;
-        if ([request respondsToSelector:@selector(valueForHTTPHeaderField:)]) {
-            NSString *existingUA = [request valueForHTTPHeaderField:@"User-Agent"];
-            if (existingUA && ![existingUA isEqualToString:customUAString]) {
-                NSMutableURLRequest *mutableReq = [request mutableCopy];
-                [mutableReq setValue:customUAString forHTTPHeaderField:@"User-Agent"];
-                return %orig(mutableReq);
+        if (preserveAppUATokens) {
+            adsApplyLosslessUAIfPossible(self, self.configuration);
+            if ([request respondsToSelector:@selector(valueForHTTPHeaderField:)]) {
+                NSString *existingUA = [request valueForHTTPHeaderField:@"User-Agent"];
+                if (existingUA.length > 0) {
+                    NSString *spoofed = adsSpoofOSVersionPreservingUA(existingUA);
+                    if (![spoofed isEqualToString:existingUA]) {
+                        NSMutableURLRequest *mutableReq = [request mutableCopy];
+                        [mutableReq setValue:spoofed forHTTPHeaderField:@"User-Agent"];
+                        return %orig(mutableReq);
+                    }
+                }
+            }
+        } else {
+            if ([self respondsToSelector:@selector(setCustomUserAgent:)]) self.customUserAgent = customUAString;
+            if ([request respondsToSelector:@selector(valueForHTTPHeaderField:)]) {
+                NSString *existingUA = [request valueForHTTPHeaderField:@"User-Agent"];
+                if (existingUA && ![existingUA isEqualToString:customUAString]) {
+                    NSMutableURLRequest *mutableReq = [request mutableCopy];
+                    [mutableReq setValue:customUAString forHTTPHeaderField:@"User-Agent"];
+                    return %orig(mutableReq);
+                }
             }
         }
     }
@@ -801,8 +935,13 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
         if ([self.configuration.preferences respondsToSelector:@selector(setJavaScriptEnabled:)])
             self.configuration.preferences.javaScriptEnabled = NO;
     }
-    if (shouldSpoofUA && [self respondsToSelector:@selector(setCustomUserAgent:)])
-        self.customUserAgent = customUAString;
+    if (shouldSpoofUA) {
+        if (preserveAppUATokens) {
+            adsApplyLosslessUAIfPossible(self, self.configuration);
+        } else if ([self respondsToSelector:@selector(setCustomUserAgent:)]) {
+            self.customUserAgent = customUAString;
+        }
+    }
     return %orig;
 }
 
@@ -845,8 +984,15 @@ static void reloadPrefsNotification(CFNotificationCenterRef center __unused,
 #endif
 
 - (void)setCustomUserAgent:(NSString *)customUserAgent {
-    if (shouldSpoofUA) %orig(customUAString);
-    else %orig;
+    if (shouldSpoofUA) {
+        if (preserveAppUATokens) {
+            %orig(adsSpoofOSVersionPreservingUA(customUserAgent));
+        } else {
+            %orig(customUAString);
+        }
+    } else {
+        %orig;
+    }
 }
 
 %end

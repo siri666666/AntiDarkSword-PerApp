@@ -126,7 +126,7 @@
       "views": [
         {
           "class": "DepictionMarkdownView",
-          "markdown": "## 5.0.1\n\n- The Info section in Settings has new GitHub and Donate icons and a Reddit link to EolnMsuk4334’s profile. All five row labels share the same alignment.",
+          "markdown": "## 5.0.2\n\n- WeChat (`com.tencent.xin`) lossless UA spoofing: replaces only the iOS version token while preserving `MicroMessenger/...` and `applicationNameForUserAgent`, fixing WeChat H5 OAuth login (`scope不能为空 / 10010`) under Lv1/Lv2/Lv3.\n- WeChat Lv3 preset excludes `blockRemoteContent` so full WebKit Lockdown Mode + Disable JIT/WebGL/WebRTC/AutoPlay/FileAccess stays active without breaking in-app web pages.",
           "useRawFormat": false
         }
       ]
@@ -142,7 +142,7 @@
         {
           "class": "DepictionTableTextView",
           "title": "Version",
-          "text": "5.0.1"
+          "text": "5.0.2"
         },
         {
           "class": "DepictionTableTextView",

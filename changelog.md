@@ -1,3 +1,8 @@
+## 5.0.2
+
+- WeChat (`com.tencent.xin`) lossless UA spoofing: replaces only the iOS version token while preserving `MicroMessenger/...` and `applicationNameForUserAgent`, fixing WeChat H5 OAuth login (`scope不能为空 / 10010`) under Lv1/Lv2/Lv3.
+- WeChat Lv3 preset excludes `blockRemoteContent` so full WebKit Lockdown Mode + Disable JIT/WebGL/WebRTC/AutoPlay/FileAccess stays active without breaking in-app web pages.
+
 ## 5.0.1
 
 - The Info section in Settings has new GitHub and Donate icons and a Reddit link to EolnMsuk4334’s profile. All five row labels share the same alignment.
